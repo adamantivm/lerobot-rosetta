@@ -28,6 +28,14 @@ goal pays torch import, CUDA init, and the full weight load. This wrapper:
 Pre/post processors are still rebuilt on every handshake: they are cheap and
 depend on the client-sent rename_map.
 
+It also supports policies trained with ``--rename_map`` (e.g. a
+``lerobot/smolvla_base`` fine-tune, whose cameras are ``camera1..3``):
+
+- an empty client rename_map keeps the one saved in the checkpoint's
+  preprocessor instead of replacing it (Rosetta's client never sends one);
+- camera images are resized under their robot names, looked up through the
+  rename map, because the stock server resizes before the preprocessor renames.
+
 Usage:
     python -m lerobot_rosetta.policy_server --host=127.0.0.1 --port=8080 \
         --policy-type=act --pretrained-name-or-path=user/repo --policy-device=cuda
@@ -49,6 +57,7 @@ from lerobot.async_inference.constants import (
 from lerobot.async_inference.helpers import RemotePolicyConfig
 from lerobot.async_inference.policy_server import PolicyServer
 from lerobot.policies import get_policy_class, make_pre_post_processors
+from lerobot.processor.rename_processor import RenameObservationsProcessorStep
 from lerobot.transport import (
     services_pb2,  # type: ignore
     services_pb2_grpc,  # type: ignore
@@ -62,6 +71,23 @@ class RosettaPolicyServer(PolicyServer):
         super().__init__(config)
         # (policy_type, pretrained_name_or_path, device) of the loaded policy.
         self._loaded_key: tuple[str, str, str] | None = None
+        # Rename map the current preprocessor applies (robot key -> policy key).
+        self._rename_map: dict[str, str] = {}
+
+    @property
+    def policy_image_features(self):
+        """Policy image features, also keyed by the robot names that rename to them.
+
+        The stock server resizes each incoming image to
+        ``policy_image_features[<robot key>].shape`` before the preprocessor
+        renames robot keys to policy keys, so a renamed camera needs an entry
+        under its robot name too.
+        """
+        features = dict(self.policy.config.image_features)
+        for robot_key, policy_key in self._rename_map.items():
+            if policy_key in features and robot_key not in features:
+                features[robot_key] = features[policy_key]
+        return features
 
     def preload(self, policy_type: str, pretrained_name_or_path: str, device: str) -> None:
         """Load the policy ahead of any client (call before binding the port)."""
@@ -131,17 +157,22 @@ class RosettaPolicyServer(PolicyServer):
         )
 
         # Processors are rebuilt every handshake: cheap, and rename_map comes
-        # from the client.
+        # from the client. An empty client map keeps the checkpoint's own (saved
+        # by lerobot-train --rename_map) instead of overriding it with nothing.
         device_override = {"device": self.device}
+        preprocessor_overrides = {"device_processor": device_override}
+        if policy_specs.rename_map:
+            preprocessor_overrides["rename_observations_processor"] = {"rename_map": policy_specs.rename_map}
         self.preprocessor, self.postprocessor = make_pre_post_processors(
             self.policy.config,
             pretrained_path=policy_specs.pretrained_name_or_path,
-            preprocessor_overrides={
-                "device_processor": device_override,
-                "rename_observations_processor": {"rename_map": policy_specs.rename_map},
-            },
+            preprocessor_overrides=preprocessor_overrides,
             postprocessor_overrides={"device_processor": device_override},
         )
+        rename_steps = [s for s in self.preprocessor.steps if isinstance(s, RenameObservationsProcessorStep)]
+        self._rename_map = dict(rename_steps[0].rename_map) if rename_steps else {}
+        if self._rename_map:
+            self.logger.info(f"Observation rename map: {self._rename_map}")
 
         self.logger.info(
             f"Handshake done in {time.perf_counter() - start:.2f}s "

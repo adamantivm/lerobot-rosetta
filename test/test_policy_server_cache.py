@@ -26,13 +26,18 @@ from types import SimpleNamespace
 import pytest
 from lerobot.async_inference.configs import PolicyServerConfig
 from lerobot.async_inference.helpers import RemotePolicyConfig
+from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.processor.rename_processor import RenameObservationsProcessorStep
 
 from lerobot_rosetta import policy_server as ps
 
 
+_CAM1 = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 256, 256))
+
+
 class _FakePolicy:
     def __init__(self):
-        self.config = SimpleNamespace()
+        self.config = SimpleNamespace(image_features={"observation.images.camera1": _CAM1})
         self.device = None
 
     def to(self, device):
@@ -47,6 +52,8 @@ class _Recorder:
         self.loads: list[tuple[str, str]] = []
         self.processor_builds: list[dict] = []
         self.fail_paths: set[str] = set()
+        # Rename map saved in the checkpoint's preprocessor (lerobot-train --rename_map).
+        self.saved_rename_map: dict[str, str] = {}
 
     def get_policy_class(self, policy_type):
         recorder = self
@@ -63,7 +70,11 @@ class _Recorder:
 
     def make_pre_post_processors(self, *args, **kwargs):
         self.processor_builds.append(kwargs)
-        return ("pre", "post")
+        # Like the real factory: an override replaces the saved step config.
+        override = kwargs.get("preprocessor_overrides", {}).get("rename_observations_processor")
+        rename_map = override["rename_map"] if override else self.saved_rename_map
+        pre = SimpleNamespace(steps=[RenameObservationsProcessorStep(rename_map=dict(rename_map))])
+        return (pre, "post")
 
 
 @pytest.fixture
@@ -137,3 +148,38 @@ def test_unsupported_policy_type_rejected(recorder, server):
     with pytest.raises(ValueError, match="not supported"):
         server.preload("not_a_policy", "user/repo", "cpu")
     assert recorder.loads == []
+
+
+_SAVED = {"observation.images.static": "observation.images.camera1"}
+
+
+def test_empty_client_rename_map_keeps_checkpoint_map(recorder, server):
+    # Rosetta's client never sends a rename_map; the checkpoint's must survive.
+    recorder.saved_rename_map = _SAVED
+    _handshake(server)
+    overrides = recorder.processor_builds[-1]["preprocessor_overrides"]
+    assert "rename_observations_processor" not in overrides
+    assert server._rename_map == _SAVED
+
+
+def test_client_rename_map_overrides_checkpoint_map(recorder, server):
+    recorder.saved_rename_map = _SAVED
+    client_map = {"observation.images.top": "observation.images.camera1"}
+    _handshake(server, rename_map=client_map)
+    overrides = recorder.processor_builds[-1]["preprocessor_overrides"]
+    assert overrides["rename_observations_processor"] == {"rename_map": client_map}
+    assert server._rename_map == client_map
+
+
+def test_policy_image_features_include_robot_names(recorder, server):
+    # The stock server resizes images by their robot key before the rename step.
+    recorder.saved_rename_map = _SAVED
+    _handshake(server)
+    features = server.policy_image_features
+    assert features["observation.images.camera1"] == _CAM1
+    assert features["observation.images.static"] == _CAM1
+
+
+def test_policy_image_features_unchanged_without_rename(recorder, server):
+    _handshake(server)
+    assert server.policy_image_features == {"observation.images.camera1": _CAM1}
